@@ -89,13 +89,14 @@ describe('waiting conditions', () => {
 });
 
 /** Mergify answers every queue command with "waiting"; the PR check finishes with `verdict` after `runMs`. */
-function fake({ verdict, runMs, checkRunsThrow = false }) {
+function fake({ verdict, runMs, checkRunsThrow = false, pushDuringRead = false }) {
   let t = Date.parse('2026-12-10T20:48:00Z');
   const start = t;
   const comments = [];
   let merged = false;
+  let head = 'head1';
   const client = {
-    pr: async () => ({ number: 9, state: merged ? 'MERGED' : 'OPEN', isDraft: false, labels: ['approved', 'queue'], headRefOid: 'head1', baseRefName: 'staging', title: 't', url: 'u', mergeCommit: merged ? { oid: 'merge1' } : null }),
+    pr: async () => ({ number: 9, state: merged ? 'MERGED' : 'OPEN', isDraft: false, labels: ['approved', 'queue'], headRefOid: head, baseRefName: 'staging', title: 't', url: 'u', mergeCommit: merged ? { oid: 'merge1' } : null }),
     mergifyCheck: async () => {
       const at = new Date(t).toISOString();
       if (t - start > runMs && verdict === 'success') {
@@ -107,6 +108,11 @@ function fake({ verdict, runMs, checkRunsThrow = false }) {
     checkRuns: async () => {
       if (checkRunsThrow) throw new Error('HTTP 404: Not Found');
       if (t - start <= runMs) return [gate('in_progress')];
+      if (pushDuringRead && head === 'head1') {
+        head = 'head2';
+        return [gate('completed', 'failure'), prCheck('failure')];
+      }
+      if (head === 'head2') return [gate('in_progress')];
       return verdict === 'failure' ? [gate('completed', 'failure'), prCheck('failure')] : [gate('completed', 'success'), prCheck('success')];
     },
     comment: async (_n, body) => comments.push(body),
@@ -115,7 +121,7 @@ function fake({ verdict, runMs, checkRunsThrow = false }) {
     prFiles: async () => [],
     openPrsWithLabel: async () => [],
   };
-  return { client, clock: () => t, sleep: async ms => { t += ms; }, comments, elapsed: () => t - start };
+  return { client, clock: () => t, sleep: async ms => { t += ms; }, comments, elapsed: () => t - start, head: () => head };
 }
 const run = f => ship({ client: f.client, number: 9, config: { shipTarget: 'staging', branches: { staging: 'staging' } }, clock: f.clock, sleep: f.sleep, root: mkdtempSync(join(tmpdir(), 'shiplane-')), timeoutMs: 4 * 60 * 60_000 });
 
@@ -136,6 +142,14 @@ describe('ship while waiting for queue conditions', () => {
     assert.equal(r.code, EXIT.dequeued);
     assert.match(r.line, /Mergify is not queueing it: waiting for check-success = PR check/);
     assert.ok(f.elapsed() >= 30 * 60_000);
+  });
+
+  it('a push while the checks are read does not stop the new head on the old head\'s failure', async () => {
+    const f = fake({ verdict: 'failure', runMs: 12 * 60_000, pushDuringRead: true });
+    const r = await run(f);
+    assert.equal(f.head(), 'head2');
+    assert.doesNotMatch(r.line, /failed on head1/);
+    assert.ok(f.elapsed() > 13 * 60_000, 'it went on polling after the push');
   });
 
   it('keeps waiting while the PR check runs, then goes on when it passes', async () => {
