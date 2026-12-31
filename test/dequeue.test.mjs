@@ -3,11 +3,12 @@
 // vitest/tsc/Biome format from the failures the launch lead quoted on #3728, #3792, #3778 and #3767 (the Actions logs
 // need a token with Actions read access).
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { classifyDequeue, commentIsDequeue, failedJobs, fixBrief, logReadError, matchPrFile, mentionedPaths, mergifyHint, parseLog, readsSourceIn, REQUEUE_COMMAND, requeueStore } from '../lib/dequeue.mjs';
+import { createClient } from '../lib/gh.mjs';
 import { EXIT, ship } from '../lib/ship.mjs';
 import { queueFailures } from '../lib/state.mjs';
 import { removeRepo, tempRepo } from './helpers.mjs';
@@ -71,6 +72,17 @@ const LOG_DATA_TABLE = log([
   '⎯⎯⎯⎯⎯⎯⎯⎯',
 ]);
 
+// A PR's change broke a test it did not touch (aldrent #6188, 27 Dec 2026), as vitest 4 prints it: with the place.
+const LOG_VITEST4 = log([
+  ' FAIL  __tests__/finance-expenses-primary.test.tsx:32:3 > Money Out Expenses > shows Add expense once',
+  'Error: [vitest] No "useQueries" export is defined on the "convex/react" mock.',
+  '⎯⎯⎯⎯⎯⎯⎯⎯',
+]);
+const LOG_LOST = log(['Running tests...', '##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped.']);
+// aldrent, 29 Dec 2026: GitHub has no log of a job whose machine is gone, only this message on it.
+const LOST_NO_LOG = { name: 'App tests (2/6)', jobId: 1, log: null, logError: 'HTTP 404: the log is gone or expired', annotations: ['The self-hosted runner lost communication with the server. Verify the machine is running and has a healthy network connection.'] };
+const GATE = { name: 'Lint + Typecheck + Build', jobId: 2, log: log(['results: success skipped failure success', '##[error]Process completed with exit code 1.']) };
+
 const jobs = (...logs) => logs.map((l, i) => ({ name: `App tests (${i + 1}/3)`, jobId: 100 + i, log: l }));
 
 describe('Mergify report', () => {
@@ -126,15 +138,15 @@ describe('classifyDequeue', () => {
     assert.deepEqual(d.own[0].prFiles, ['apps/app/app/(authenticated)/operator/components/communication-settings.tsx']);
   });
 
-  it('not own: a guard test names another PR\'s file (#3792 failure, seen from #3767)', () => {
+  it('unknown: a guard test names another PR\'s file (#3792 failure, seen from #3767)', () => {
     const d = classifyDequeue({ jobs: jobs(LOG_DISABLED_GUARD), prFiles: PR_3767 });
-    assert.equal(d.verdict, 'not-own');
-    assert.match(d.reason, /another PR in the batch/);
+    assert.equal(d.verdict, 'unknown');
+    assert.match(d.reason, /^App tests \(1\/3\) failed in __tests__\/disabled-reason-guard\.test\.ts$/);
   });
 
   it('own: a test that reads source files counts as a guard, even without "guard" in its name', () => {
     const l = LOG_DISABLED_GUARD.replaceAll('disabled-reason-guard.test.ts', 'forms-audit.test.ts');
-    assert.equal(classifyDequeue({ jobs: jobs(l), prFiles: PR_3792 }).verdict, 'not-own');
+    assert.equal(classifyDequeue({ jobs: jobs(l), prFiles: PR_3792 }).verdict, 'unknown');
     assert.equal(classifyDequeue({ jobs: jobs(l), prFiles: PR_3792, readsSource: f => f.endsWith('forms-audit.test.ts') }).verdict, 'own');
   });
 
@@ -143,7 +155,7 @@ describe('classifyDequeue', () => {
     const d = classifyDequeue({ jobs: jobs(l), prFiles: ['package.json', 'src/a.ts'] });
     assert.equal(d.verdict, 'own');
     assert.deepEqual(d.own[0].prFiles, ['package.json']);
-    assert.equal(classifyDequeue({ jobs: jobs(l), prFiles: ['other/package.jsonc'] }).verdict, 'not-own');
+    assert.equal(classifyDequeue({ jobs: jobs(l), prFiles: ['other/package.jsonc'] }).verdict, 'unknown');
     assert.deepEqual(mentionedPaths('see apps/web/package.json: bad'), ['apps/web/package.json']);
   });
 
@@ -172,19 +184,45 @@ describe('classifyDequeue', () => {
     assert.equal(d.own[0].why, 'a typecheck error points at a PR file');
   });
 
-  it('not own: infra (lost runner)', () => {
-    const l = log(['Running tests...', '##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped.']);
-    const d = classifyDequeue({ jobs: [{ name: 'App tests (1/3)', jobId: 1, log: l }], prFiles: PR_3728 });
-    assert.equal(d.verdict, 'not-own');
-    assert.match(d.reason, /^infra: App tests \(1\/3\): The runner has received a shutdown signal/);
+  it('lost machine: every failed job lost its CI machine, by the log or by GitHub\'s message on the job', () => {
+    const byLog = classifyDequeue({ jobs: jobs(LOG_LOST), prFiles: PR_3728 });
+    assert.equal(byLog.verdict, 'lost-machine');
+    assert.match(byLog.reason, /^the CI machine was lost \(App tests \(1\/3\): The runner has received a shutdown signal\)$/);
+    // A lost machine often leaves no log. The gate job that sums up the others failed too, and says nothing new.
+    assert.equal(classifyDequeue({ jobs: [LOST_NO_LOG, GATE], prFiles: PR_3728 }).verdict, 'lost-machine');
   });
 
-  it('unknown, never not own, when a log cannot be read (403), and the reason says why', () => {
+  it('unknown: a lost machine beside any other failed job is not requeued', () => {
+    const others = {
+      'a failed test': { name: 'Backend', jobId: 3, log: LOG_VITEST4 },
+      'a step that failed for another reason': { name: 'Formal models', jobId: 3, log: log(['##[error]Adoptium API temporarily offline']) },
+      'a log that could not be read': { name: 'Lint', jobId: 3, log: null, logError: 'HTTP 502' },
+    };
+    for (const [what, other] of Object.entries(others)) {
+      const d = classifyDequeue({ jobs: [LOST_NO_LOG, other, GATE], prFiles: PR_3728 });
+      assert.equal(d.verdict, 'unknown', what);
+      assert.match(d.reason, new RegExp(other.name), what);
+    }
+  });
+
+  it('unknown: no lost machine from words a test or a build printed', () => {
+    for (const line of ['Error: socket hang up', 'JavaScript heap out of memory', 'HTTP 502', 'the worker lost communication with the server']) {
+      assert.equal(classifyDequeue({ jobs: jobs(log([line, '##[error]Process completed with exit code 1.'])), prFiles: PR_3728 }).verdict, 'unknown', line);
+    }
+  });
+
+  it('unknown: only the job that sums up the others is in the report', () => {
+    const d = classifyDequeue({ jobs: [GATE], prFiles: PR_3728 });
+    assert.equal(d.verdict, 'unknown');
+    assert.equal(d.reason, 'only a job that sums up other jobs failed');
+  });
+
+  it('unknown, when a log cannot be read (403), and the reason says why', () => {
     const logError = logReadError(Object.assign(new Error('gh: Resource not accessible by integration (HTTP 403)'), { stderr: '' }));
     const d = classifyDequeue({ jobs: [{ name: 'App tests (2/3)', jobId: 1, log: null, logError }], prFiles: PR_3728 });
     assert.equal(d.verdict, 'unknown');
     assert.match(d.reason, /App tests \(2\/3\) \(HTTP 403: the GitHub token cannot read Actions logs/);
-    // One readable log with another PR's failure does not make the unread one not own.
+    // One readable log with another PR's failure does not explain the unread one.
     const mixed = classifyDequeue({ jobs: [{ name: 'App tests (1/3)', jobId: 2, log: LOG_DISABLED_GUARD }, { name: 'App tests (2/3)', jobId: 1, log: null, logError }], prFiles: PR_3767 });
     assert.equal(mixed.verdict, 'unknown');
   });
@@ -277,25 +315,43 @@ describe('ship on dequeue', () => {
     assert.ok(!f.comments.includes(REQUEUE_COMMAND));
   });
 
-  it('not its own: requeues once with one comment, then stops on a second not-own dequeue', async () => {
+  it('lost machine: requeues once with one comment, then stops on a second one', async () => {
     const root = tempRoot();
-    const f = fake({ files: PR_3767, logs: { 11: LOG_DISABLED_GUARD, 12: LOG_DISABLED_GUARD }, dequeues: [report(11), report(12)] });
+    const f = fake({ files: PR_3767, logs: { 11: LOG_LOST, 12: LOG_LOST }, dequeues: [report(11), report(12)] });
     const r = await run(f, root);
     assert.equal(r.code, EXIT.dequeued);
-    assert.match(r.line, /second time for a failure that is not its own/);
+    assert.match(r.line, /second time: the CI machine was lost/);
     assert.equal(f.comments.filter(c => c === REQUEUE_COMMAND).length, 1);
     assert.equal(f.comments.filter(c => c.startsWith('shiplane: Mergify took this PR out')).length, 1);
   });
 
-  it('not its own, then merged after the requeue: no stop', async () => {
+  it('lost machine, then merged after the requeue: no stop', async () => {
     const root = tempRoot();
-    const f = fake({ files: PR_3767, logs: { 11: LOG_DISABLED_GUARD }, dequeues: [report(11)] });
+    const f = fake({ files: PR_3767, logs: { 11: LOG_LOST }, dequeues: [report(11)] });
     const base = f.client.pr;
     let polls = 0;
     f.client.pr = async () => (++polls > 12 ? { ...(await base()), state: 'MERGED', mergeCommit: { oid: 'm1' } } : base());
     const r = await run(f, root);
     assert.equal(r.code, EXIT.ok);
     assert.equal(f.comments.filter(c => c === REQUEUE_COMMAND).length, 1);
+  });
+
+  it('a failed test that is not in the PR: exit 3 names the job and the test, nothing is requeued', async () => {
+    const f = fake({ files: PR_3767, logs: { 11: LOG_VITEST4 }, dequeues: [report(11)] });
+    const r = await run(f, tempRoot());
+    assert.equal(r.code, EXIT.dequeued);
+    assert.match(r.line, /not requeued: App tests \(2\/3\) failed in __tests__\/finance-expenses-primary\.test\.tsx/);
+    assert.match(r.next, /read the log of each job named here/);
+    assert.ok(!f.comments.includes(REQUEUE_COMMAND));
+  });
+
+  it('a lost machine with no log is requeued by GitHub\'s message on the job; without that message it is not', async () => {
+    for (const [annotations, requeued] of [[async () => LOST_NO_LOG.annotations, 1], [async () => { throw new Error('HTTP 502'); }, 0]]) {
+      const f = fake({ files: PR_3767, logs: {}, dequeues: [report(11), report(11)] });
+      f.client.jobAnnotations = annotations;
+      assert.equal((await run(f, tempRoot())).code, EXIT.dequeued);
+      assert.equal(f.comments.filter(c => c === REQUEUE_COMMAND).length, requeued);
+    }
   });
 
   it('taken out by hand (no failed job): stops with exit 3 as before', async () => {
@@ -308,7 +364,7 @@ describe('ship on dequeue', () => {
 });
 
 describe('ship on dequeue: review fixes from aldrent #3825 and 1.2.0 queue failures', () => {
-  it('a log read that gets 403 is not treated as not own: exit 3, the line says 403, nothing requeued', async () => {
+  it('a log read that gets 403: exit 3, the line says 403, nothing requeued', async () => {
     const root = tempRoot();
     const f = fake({ files: PR_3767, logs: {}, dequeues: [report(11)] });
     const r = await run(f, root);
@@ -333,7 +389,7 @@ describe('ship on dequeue: review fixes from aldrent #3825 and 1.2.0 queue failu
 
   it('records the requeue before commenting: a failed comment makes the next run stop instead of commenting again', async () => {
     const root = tempRoot();
-    const f = fake({ files: PR_3767, logs: { 11: LOG_DISABLED_GUARD }, dequeues: [report(11), report(11)] });
+    const f = fake({ files: PR_3767, logs: { 11: LOG_LOST }, dequeues: [report(11), report(11)] });
     const comment = f.client.comment;
     f.client.comment = async (n, body) => {
       if (body.startsWith('shiplane: Mergify took')) throw new Error('HTTP 502');
@@ -349,7 +405,7 @@ describe('ship on dequeue: review fixes from aldrent #3825 and 1.2.0 queue failu
     assert.equal(f.comments.filter(c => c.startsWith('shiplane: Mergify took')).length, 0);
   });
 
-  it('an own failure counts against the head for 1.2.0\'s queue-failure refusal; a not-own one does not', async () => {
+  it('an own failure counts against the head for 1.2.0\'s queue-failure refusal; a lost machine does not', async () => {
     const dequeued = jobId => report(jobId).replace('**Reason**\n\nchecks failed', '**Reason**\n\nThe merge conditions cannot be satisfied due to failing checks');
     const ownRoot = tempRoot();
     const own = fake({ files: PR_3728, logs: { 11: LOG_PAGED_READ_GUARD }, dequeues: [dequeued(11)] });
@@ -357,14 +413,14 @@ describe('ship on dequeue: review fixes from aldrent #3825 and 1.2.0 queue failu
     assert.equal(queueFailures({ root: ownRoot, number: 9 }).failed('head1').count, 1);
 
     const otherRoot = tempRoot();
-    const other = fake({ files: PR_3767, logs: { 11: LOG_DISABLED_GUARD, 12: LOG_DISABLED_GUARD }, dequeues: [dequeued(11), dequeued(12)] });
+    const other = fake({ files: PR_3767, logs: { 11: LOG_LOST, 12: LOG_LOST }, dequeues: [dequeued(11), dequeued(12)] });
     assert.equal((await run(other, otherRoot, { failures: queueFailures({ root: otherRoot, number: 9 }) })).code, EXIT.dequeued);
     assert.equal(queueFailures({ root: otherRoot, number: 9 }).failed('head1'), null);
   });
 
   it('a dequeue after the requeue that no run saw (the run was killed): a new run stops with exit 3, posting nothing', async () => {
     const root = tempRoot();
-    const f = fake({ files: PR_3767, logs: { 11: LOG_DISABLED_GUARD }, dequeues: [report(11)] });
+    const f = fake({ files: PR_3767, logs: { 11: LOG_LOST }, dequeues: [report(11)] });
     requeueStore(root, 9).record('head1', 'another PR', f.clock() - 5 * 60_000);
     await f.client.comment(9, REQUEUE_COMMAND); // Mergify answers the earlier requeue: dequeued again, a minute from now
     await f.sleep(2 * 60_000);
@@ -377,7 +433,7 @@ describe('ship on dequeue: review fixes from aldrent #3825 and 1.2.0 queue failu
 
   it('a restart right after a requeue does not read the dequeue it already requeued for as a second one', async () => {
     const root = tempRoot();
-    const f = fake({ files: PR_3767, logs: { 11: LOG_DISABLED_GUARD }, dequeues: [report(11)] });
+    const f = fake({ files: PR_3767, logs: { 11: LOG_LOST }, dequeues: [report(11)] });
     await f.client.comment(9, '@mergifyio queue'); // the first dequeue, handled by the killed run
     await f.sleep(60_000);
     requeueStore(root, 9).record('head1', 'another PR', f.clock() + 10_000);
@@ -413,6 +469,29 @@ describe('readsSourceIn', () => {
   });
 });
 
+describe('jobLog', () => {
+  // A stand-in for gh, first on PATH. The new one refuses a log with colour codes without the flag; the old one has no such flag.
+  const withGh = (script, fn) => {
+    const dir = tempRoot();
+    writeFileSync(join(dir, 'gh'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${dir}:${path}`;
+    try {
+      return fn(createClient('o/r'));
+    } finally {
+      process.env.PATH = path;
+    }
+  };
+  it('reads a log with colour codes, with a new gh and with an old one', () => {
+    const fresh = 'case "$*" in *--allow-escape-sequences*) printf "\\033[31mFAIL\\033[0m";; *) echo "the response contains terminal escape sequences" >&2; exit 1;; esac';
+    const old = 'case "$*" in *--allow-escape-sequences*) echo "unknown flag: --allow-escape-sequences" >&2; exit 1;; *) printf "\\033[31mFAIL\\033[0m";; esac';
+    for (const script of [fresh, old]) assert.equal(withGh(script, c => c.jobLog(1)), '\u001b[31mFAIL\u001b[0m');
+  });
+  it('another error is passed on', () => {
+    assert.throws(() => withGh('echo "gh: Not Found (HTTP 404)" >&2; exit 1', c => c.jobLog(1)), /HTTP 404/);
+  });
+});
+
 describe('parseLog', () => {
   it('reads a vitest failure block up to the rule line', () => {
     const [f] = parseLog(LOG_PAGED_READ_GUARD);
@@ -423,5 +502,10 @@ describe('parseLog', () => {
   it('reads a vitest line with a workspace prefix', () => {
     const [f] = parseLog(log(['app-vite test:  FAIL  src/routes.test.ts > routes > has every page']));
     assert.equal(f.file, 'src/routes.test.ts');
+  });
+  it('reads vitest 4: the place after the file name, and a file that did not load', () => {
+    assert.equal(parseLog(LOG_VITEST4)[0].file, '__tests__/finance-expenses-primary.test.tsx');
+    const [f] = parseLog(log([' FAIL  src/__tests__/app-page.test.tsx [ src/__tests__/app-page.test.tsx ]', 'Error: Failed to resolve import']));
+    assert.equal(f.file, 'src/__tests__/app-page.test.tsx');
   });
 });

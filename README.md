@@ -67,17 +67,15 @@ failure it is. It never skips, loosens or edits a test.
   code (never the test), runs the failing test and the pre-push gate, pushes, and runs `shiplane <pr> --background` again,
   which queues the PR again. The brief names the PR, the failing tests with their output, the PR files they point at, the
   other failures in the batch, and any log it could not read.
-- **Not own** (the failures are in other PRs' files, or infra such as a lost runner): it posts one comment saying why, then
+- **Lost machine** (every failed job lost its CI machine, by GitHub's own message on the job): it posts one comment saying why, then
   `@mergifyio requeue`, once per head. The count is in `.agents/state/requeue-<pr>.json` and is written before the comment,
-  so a failed post never comments twice. A second not-own dequeue of the same head exits 3. A not-own failure does not count
+  so a failed post never comments twice. A second one for the same head exits 3. A lost machine does not count
   against the head in `queue-failed-<pr>.json`.
-- **Logs not readable** (HTTP 403: the token has no Actions read access): it is not called not own. It exits 3 and the line
-  names each job and why.
+- **Anything else** (a failed test that is not in the PR, a log it cannot read or explain): it never requeues. It exits 3, and
+  the line names each failed job, so the thread that owns the PR reads the log. A PR often breaks a test it did not change.
 - **No failed job** in the report (taken out by hand or by a queue rule), or a conflict: exit 3 as before.
 - A run that restarts after the requeue (its shell was killed) reads the requeue file first: a dequeue it missed is decided
   before it posts, and the dequeue the earlier run already requeued for is not counted twice.
-- Known limit: an unchanged, non-guard test that fails because of the PR's code is read as not own. It is requeued once, and
-  the second dequeue exits 3.
 
 ## Settings (`.agents/config.yml`)
 
