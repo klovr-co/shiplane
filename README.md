@@ -73,17 +73,20 @@ failure it is. It never skips, loosens or edits a test.
   cancel or exit 137 or 143): it posts one comment saying why, then `@mergifyio requeue`, once per head. The count is in
   `.agents/state/requeue-<pr>.json` and is written before the comment, so a failed post never comments twice. The comment names
   the head sha, and such comments by the same GitHub login count too, so another worktree or machine does not requeue it again.
+  Two GitHub logins can each requeue it once.
   A second one for the same head exits 3. A lost machine does not count against the head in `queue-failed-<pr>.json`.
 - **Anything else** (a failed test that is not in the PR, a failed check with no Actions link, a log or message it cannot read or
   explain): it never requeues. It exits 3, and the line names each failed job, so the thread that owns the PR reads the log. A PR
-  often breaks a test it did not change.
+  often breaks a test it did not change. Not requeued either: when the job ran out of memory or had a failed test before its machine went, and
+  when Mergify's list of failed checks is in a form it does not know, or its comment names a check that the summary does not.
 - **Taken out by a person, a queue rule or a conflict**: exit 3 with the reason. The failed jobs of an earlier batch, which the
   report can still list, decide nothing.
 - Before every write (a comment, a label, the requeue record, the dequeue command) it reads the PR again. `hold`, `needs-owner`, a
   draft, a closed PR, or an owner file without `approved` stops it. When the head moved, it writes nothing and goes on with the new
   head: an old head's failure never dequeues a new one.
 - A run that starts on a dequeued head decides that dequeue first, unless a run in the same checkout already reported it: so a
-  failure that nobody saw (the shell was killed) is reported once, and the next run queues the head. When an earlier run already
+  failure that nobody saw (the shell was killed) is reported once, and the next run prints that reason and queues the head. The same
+  goes for a head pushed during the run. A draft with such a dequeue is not marked ready. When an earlier run already
   requeued it, the new run waits 3 min for Mergify, posts `@mergifyio queue` at most once, then exits 5.
 - The run lock (`ship-<pr>.lock`) is per worktree: two worktrees or machines can ship the same PR at the same time. Run it from one.
 

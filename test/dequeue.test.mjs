@@ -122,7 +122,7 @@ describe('Mergify report', () => {
     const texts = {
       'no link': `${linked}\n- ❌ \`Preview\``,
       'another CI': `${linked}\n- ❌ [\`Preview\`](https://ci.example.com/1)`,
-      'no link in the report': report({ failing_checks: [{ name: 'App tests (1/3)', url: 'https://github.com/o/r/actions/runs/5/job/11' }, { name: 'Preview', url: null }] }),
+      'no link in the report': report({ failing_checks: [{ name: 'App tests (1/3)', url: 'https://github.com/o/r/actions/runs/5/job/11' }, { name: 'Preview', url: null }], failing_checks_count: 2 }),
       'only counted': report({ failing_checks_count: 2 }),
     };
     for (const [what, text] of Object.entries(texts)) {
@@ -132,9 +132,16 @@ describe('Mergify report', () => {
       const all = found.map(j => (j.jobId ? { ...j, log: LOG_LOST, annotations: [] } : { ...j, log: null }));
       const d = classifyDequeue({ jobs: all, prFiles: [] });
       assert.equal(d.verdict, 'unknown', what);
-      assert.match(d.reason, /Mergify gave no job link/, what);
+      assert.match(d.reason, what === 'only counted' ? /not complete/ : /Mergify gave no job link/, what);
     }
     assert.equal(failedJobs(linked).length, 1);
+    assert.equal(failedJobs(report({ failing_checks_count: 1 })).length, 1);
+    // A form shiplane does not know: unread, not an exception.
+    for (const odd of [{ failing_checks: null }, { failing_checks: { a: 1 } }, { failing_checks: 'x' }, { failing_checks: [null], failing_checks_count: 1 }, {}, { failing_checks_count: 0 }]) {
+      const d = classifyDequeue({ jobs: failedJobs(report(odd)).map(j => (j.jobId ? { ...j, log: LOG_LOST, annotations: [] } : { ...j, log: null })), prFiles: [] });
+      assert.equal(d.verdict, 'unknown', JSON.stringify(odd));
+      assert.match(d.reason, /in a form shiplane does not know, or it is not complete/);
+    }
   });
   it('finds no failed job when someone took the PR out by hand', () => {
     assert.deepEqual(failedJobs('### 🚫 Left the queue\n- ⏹️ **Testing stopped** · draft [#3814](/klovr-co/aldrent/pull/3814)'), []);
@@ -251,6 +258,13 @@ describe('classifyDequeue', () => {
     assert.equal(lost([SHUTDOWN, '##[error]Process completed with exit code 1.']), null);
     assert.equal(lost([SHUTDOWN], [failure('Process completed with exit code 1.')]), null, 'the other failure is an annotation');
     assert.equal(lost(['x'], [failure(LOST_MESSAGE), failure('Cannot find name "a".')]), null);
+    // Out of memory or a failed test before the machine went: the job failed by itself.
+    for (const own of ['FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory', '##[error]Process completed with exit code 137.', '   × shows the total 12ms', ' FAIL  Unit tests', 'app-vite test:    × shows the total 12ms']) {
+      assert.equal(lost([own, SHUTDOWN]), null, own);
+      assert.equal(lost([own], [failure(LOST_MESSAGE)]), null, own);
+    }
+    assert.equal(lostMachine({ log: null, logGone: true, annotations: [failure('Process completed with exit code 137.'), failure(LOST_MESSAGE)] }), null, 'no log says which came first');
+    assert.equal(lost([SHUTDOWN, '##[error]Process completed with exit code 137.'], [failure('Process completed with exit code 137.')]), sign);
     // GitHub's whole message only: an app or a test can say the same words.
     for (const said of ['Error: the worker lost communication with the server', 'The hosted runner of the shop lost its order', `Error: ${LOST_MESSAGE}`]) {
       assert.equal(lost([`##[error]${said}`]), null, said);
@@ -720,6 +734,112 @@ describe('ship puts a PR back only for a lost machine (review of #17, 31 Dec 202
     const r = await run(f, tempRoot());
     assert.equal(r.code, EXIT.dequeued);
     assert.match(r.line, /could not read its comments/);
+    assert.equal(commands(f).length, 1);
+  });
+
+  it('2 runs from 2 worktrees: the second sees the first one\'s requeue of the same dequeue, and does not dequeue', async () => {
+    const f = lostOnce();
+    f.onRead = name => {
+      if (name !== 'jobLog') return;
+      f.onRead = () => {};
+      f.comments.push(requeueComment({ reason: 'the CI machine was lost (x)' }, 'head1')); // the other run, a moment ago
+      f.times.push(Date.parse(f.checks.get('head1').completedAt) + 30_000);
+      f.checks.set('head1', { status: 'in_progress', title: 'Running merge queue checks', summary: '' });
+    };
+    const base = f.client.pr;
+    let polls = 0;
+    f.client.pr = async n => (++polls > 14 ? { ...(await base(n)), state: 'MERGED', mergeCommit: { oid: 'm1' } } : base(n));
+    const r = await run(f, tempRoot());
+    assert.equal(r.code, EXIT.ok, r.line);
+    assert.deepEqual(commands(f), ['@mergifyio queue']);
+    assert.ok(!f.comments.includes(DEQUEUE_COMMAND));
+  });
+
+  it('a pushed head that already has a failed dequeue is read before it is queued', async () => {
+    const f = fake({ files: PR_3767, logs: { 11: LOG_LOST, 12: LOG_VITEST4 }, dequeues: [report(11)] });
+    f.onRead = name => {
+      if (name !== 'jobLog') return;
+      f.onRead = () => {};
+      f.pr.headRefOid = 'head2';
+      f.checks.set('head2', f.settled('Dequeued — checks failed', report(12), 0));
+    };
+    const r = await run(f, tempRoot());
+    assert.equal(r.code, EXIT.dequeued, r.line);
+    assert.match(r.line, /finance-expenses-primary\.test\.tsx/);
+    assert.equal(commands(f).length, 1, 'head2 is not queued');
+  });
+
+  it('draft: marks ready only a PR that was a draft at the start, and not before an unread dequeue is decided', async () => {
+    const ready = f => { f.client.ready = async () => { f.readied = true; f.pr.isDraft = false; }; return f; };
+    const normal = ready(lostOnce({ dequeues: [] }));
+    normal.pr.isDraft = true;
+    await run(normal, tempRoot(), { timeoutMs: 60_000 });
+    assert.ok(normal.readied);
+    assert.equal(commands(normal).length, 1);
+
+    const meanwhile = ready(lostOnce());
+    const r = await run(meanwhile, tempRoot(), { pushCheck: async () => { meanwhile.pr.isDraft = true; return { ok: true }; } });
+    assert.equal(r.code, EXIT.refused);
+    assert.match(r.line, /someone made it a draft/);
+    assert.ok(!meanwhile.readied);
+    assert.deepEqual(commands(meanwhile), []);
+
+    for (const [log, code, line] of [[LOG_VITEST4, EXIT.dequeued, /finance-expenses-primary/], [LOG_LOST, EXIT.refused, /it is a draft/]]) {
+      const unread = ready(fake({ files: PR_3767, logs: { 11: log }, dequeues: [] }));
+      unread.pr.isDraft = true;
+      unread.checks.set('head1', unread.settled('Dequeued — checks failed', report(11), 0));
+      const u = await run(unread, tempRoot());
+      assert.equal(u.code, code, u.line);
+      assert.match(u.line, line);
+      assert.ok(!unread.readied);
+      assert.deepEqual(commands(unread), []);
+    }
+  });
+
+  it('hold while the PR\'s files are read for the owner check: no queue command', async () => {
+    const f = lostOnce();
+    f.pr.labels = [];
+    f.onRead = name => { if (name === 'prFiles' && f.pr.labels.includes('queue')) f.pr.labels.push('hold'); };
+    const r = await run(f, tempRoot(), { config: { shipTarget: 'staging', branches: { staging: 'staging' }, needsOwner: { paths: ['nothing/**'], categories: [] } } });
+    assert.equal(r.code, EXIT.refused, r.line);
+    assert.equal(r.waiting, 'hold');
+    assert.deepEqual(commands(f), []);
+  });
+
+  it('a lost machine, but the comment names a check the summary does not, or cannot be read: not requeued', async () => {
+    const dequeuedAt = '2026-11-25T19:01:00Z';
+    const comment = MERGIFY_6188.replaceAll(/"left_at": "[^"]+"/g, `"left_at": "${dequeuedAt}"`); // names App tests (1/6)
+    const f = lostOnce({ mergifyComment: comment });
+    const r = await run(f, tempRoot());
+    assert.equal(r.code, EXIT.dequeued);
+    assert.match(r.line, /App tests \(1\/6\) \(only Mergify's comment names it\)/);
+    assert.equal(commands(f).length, 1);
+
+    const refused = lostOnce();
+    refused.client.mergifyComment = async () => { throw new Error('gh: HTTP 403'); };
+    const c = await run(refused, tempRoot());
+    assert.equal(c.code, EXIT.dequeued);
+    assert.match(c.line, /Mergify's comment \(HTTP 403/);
+    assert.equal(commands(refused).length, 1);
+  });
+
+  it('a run killed after it recorded the reason: the next run says it before it queues; an old dequeue is called one', async () => {
+    const root = tempRoot();
+    const f = fake({ files: PR_3767, logs: { 11: LOG_VITEST4 }, dequeues: [] });
+    f.checks.set('head1', f.settled('Dequeued — checks failed', report(11), 0));
+    const removeLabels = f.client.removeLabels;
+    f.client.removeLabels = async () => new Promise(() => {}); // the shell dies here: no result line
+    let first = 'no result';
+    run(f, root).then(r => { first = r; });
+    await new Promise(done => setTimeout(done, 100));
+    assert.equal(first, 'no result');
+    f.client.removeLabels = removeLabels;
+    const said = [];
+    const second = await run(f, root, { timeoutMs: 60_000, log: t => said.push([t, commands(f).length]) });
+    const told = said.find(([t]) => /an earlier run stopped on it: .*finance-expenses-primary\.test\.tsx.*may be an old one/.test(t));
+    assert.ok(told, JSON.stringify(said));
+    assert.equal(told[1], 0, 'said before the queue command');
+    assert.match(second.next, /an earlier run stopped on this head: .*finance-expenses-primary/, 'also in the one line of a --background run');
     assert.equal(commands(f).length, 1);
   });
 
