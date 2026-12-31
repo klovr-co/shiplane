@@ -4,7 +4,7 @@
 export class World {
   constructor({ pr = {}, registerDelayMs = 15_000, queueDelayMs = 10_000, mergeAfterMs = 20 * 60_000, ignoreComments = 0, deploys = {}, mergeSha = 'm'.repeat(40), otherHotfix = [], files = ['src/app.ts'], hotfixAt = {}, otherQueued = [], jobs = null, headAgeMs = 10 * 60_000 } = {}) {
     this.t = Date.parse('2026-10-29T08:00:00Z');
-    this.pr = { number: 7, state: 'OPEN', isDraft: false, labels: [], headRefOid: 'a'.repeat(40), baseRefName: 'main', mergeCommit: null, url: 'https://github.com/o/r/pull/7', ...pr };
+    this.pr = { number: 7, state: 'OPEN', isDraft: false, labels: [], headRefOid: 'a'.repeat(40), headRefName: 'feature', baseRefName: 'main', mergeCommit: null, url: 'https://github.com/o/r/pull/7', ...pr };
     this.checks = new Map([[this.pr.headRefOid, this.check('completed', 'Merge queue is ready')]]);
     this.comments = [];
     this.calls = [];

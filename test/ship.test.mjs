@@ -503,6 +503,7 @@ test('a queueCheckCommand with no checkout to run it in is an error, not a skipp
 // The re-queue guards: a real repo for the checkout, the fake Mergify for the PR.
 function guardWorld(worldOpts = {}) {
   const dir = tempRepo();
+  testGit(dir, ['checkout', '-q', '-b', 'feature']);
   const head = () => testGit(dir, ['rev-parse', 'HEAD']).trim();
   const w = new World({ pr: { headRefOid: head() }, deploys: {}, ...worldOpts });
   const logs = [];
@@ -604,7 +605,7 @@ test('unpushed commits (or an uncommitted change) are refused before anything is
     writeFiles(g.dir, { 'README.md': 'edited\n' });
     const dirty = await ship(g.opts());
     assert.equal(dirty.code, EXIT.refused);
-    assert.match(dirty.line, /not committed/);
+    assert.match(dirty.line, /1 file\(s\) are changed \(README\.md\).*not committed/);
     assert.deepEqual(g.w.calls, []);
   } finally {
     g.done();
@@ -614,6 +615,7 @@ test('unpushed commits (or an uncommitted change) are refused before anything is
 test('with queueCheckCommand the head check is shared: no second HEAD check, the push check runs first', async () => {
   const q = queueCheckWorld({ command: 'true' });
   try {
+    testGit(q.dir, ['checkout', '-q', '-B', 'feature']);
     commit(q.dir, { 'late.txt': 'x\n' }, 'one more');
     const out = await ship({ ...q.opts(), pushCheck: createPushCheck({ root: q.dir, number: 7 }) });
     assert.equal(out.code, EXIT.refused);

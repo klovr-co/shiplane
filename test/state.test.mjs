@@ -79,7 +79,7 @@ test('shiplane ship --background: no progress on the terminal, one result line, 
   const code = await shipCommand({ root: dir, number: 7, background: true, env: { SHIPLANE_SESSION_ID: 'sess-bg' }, client: o.client, config: o.config, workflowFiles: ['deploy.yml'], sleep: o.sleep, clock: o.clock, out: t => out.push(t), err: t => err.push(t) });
   assert.equal(code, 0);
   assert.deepEqual(err, []);
-  assert.deepEqual(out, ['shiplane ship #7: merged mmmmmmm into main · deploy: deploy.yml success · live: https://app.example.com']);
+  assert.deepEqual(out, [`shiplane ship #7: merged mmmmmmm into main · deploy: deploy.yml success · live: https://app.example.com · queued PR head ${w.pr.headRefOid}`]);
   const state = readJson(shipStatePath(dir, 7));
   assert.equal(state.status, 'done');
   assert.equal(state.code, 0);
