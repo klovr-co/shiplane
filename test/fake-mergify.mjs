@@ -61,6 +61,8 @@ export class World {
       headUpdatedAt: () => w.headAt,
       prFiles: () => [...w.files],
       labelAddedAt: n => w.hotfixAt[n] ?? w.t - 60_000,
+      myComments: () => w.comments.map(c => ({ body: c.body, at: c.t })),
+      jobAnnotations: () => [],
       runJobs: () => w.jobs ?? [{ name: 'deploy', conclusion: 'success' }],
       ready: () => { log('ready'); w.pr.isDraft = false; },
       addLabels: (_, labels) => { log('addLabels', labels); w.pr.labels.push(...labels); },

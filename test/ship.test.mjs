@@ -4,6 +4,7 @@ import { classify, dequeueKind, dequeueReason, EXIT, ship, waitingFor } from '..
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { requeueStore } from '../lib/dequeue.mjs';
 import { createPushCheck, createQueueCheck } from '../lib/queue-check.mjs';
 import { queueFailures } from '../lib/state.mjs';
 import { CONFIG, World } from './fake-mergify.mjs';
@@ -109,10 +110,20 @@ test('a red batch: exit 3 with Mergify\'s reason and the next step', async () =>
   assert.match(out.next, /fix the failure, push, then run shiplane 7 again/);
 });
 
+/** Ship from a checkout where an earlier run already reported the dequeue at `time`. */
+async function shipKnown(w, time) {
+  const root = tempRepo();
+  try {
+    requeueStore(root, w.pr.number).report(w.pr.headRefOid, Date.parse(time));
+    return await ship(w.opts({ config: { ...CONFIG, deployWorkflows: [] }, root }));
+  } finally {
+    removeRepo(root);
+  }
+}
 test('an old "Dequeued" answer from before this run is not read as a new failure', async () => {
   const w = new World({ deploys: {} });
   w.checks.set(w.pr.headRefOid, { ...w.check('completed', 'Dequeued — checks failed'), completedAt: '2026-10-29T07:00:00Z' });
-  const out = await ship(w.opts({ config: { ...CONFIG, deployWorkflows: [] } }));
+  const out = await shipKnown(w, '2026-10-29T07:00:00Z');
   assert.equal(out.code, EXIT.ok, out.line);
 });
 
@@ -216,7 +227,7 @@ test('a second stale answer after a re-post is also ignored', async () => {
   const w = new World({ ignoreComments: 1, deploys: {} });
   w.queueDelayMs = 5 * 60_000; // Mergify is slow to answer
   w.checks.set(w.pr.headRefOid, { ...w.check('completed', 'Dequeued — checks failed'), completedAt: '2026-10-29T07:00:00Z' });
-  const out = await ship(w.opts({ config: { ...CONFIG, deployWorkflows: [] } }));
+  const out = await shipKnown(w, '2026-10-29T07:00:00Z');
   assert.equal(out.code, EXIT.ok, out.line);
 });
 
@@ -508,7 +519,7 @@ function guardWorld(worldOpts = {}) {
   const w = new World({ pr: { headRefOid: head() }, deploys: {}, ...worldOpts });
   const logs = [];
   const config = { ...CONFIG, deployWorkflows: [] };
-  const opts = (extra = {}) => w.opts({ config, log: t => logs.push(t), failures: queueFailures({ root: dir, number: 7 }), pushCheck: createPushCheck({ root: dir, number: 7 }), ...extra });
+  const opts = (extra = {}) => w.opts({ config, root: dir, log: t => logs.push(t), failures: queueFailures({ root: dir, number: 7 }), pushCheck: createPushCheck({ root: dir, number: 7 }), ...extra });
   return { dir, w, opts, head, logs, done: () => removeRepo(dir) };
 }
 const CONFLICT = { title: 'Dequeued — conflict with base branch', summary: '**Reason**\n\nThe pull request conflicts with `main`' };
@@ -662,7 +673,7 @@ test('settle: a head older than the settle period is queued at once; a push duri
     g.w.at(20_000, () => { g.w.pr.headRefOid = 'c'.repeat(40); });
     const out = await ship(g.opts({ settleMs: 60_000 }));
     assert.equal(out.code, EXIT.refused);
-    assert.match(out.line, /changed while waiting/);
+    assert.match(out.line, /the PR changed before it was queued/);
     assert.equal(comments(g.w).length, 0);
   } finally {
     g.done();

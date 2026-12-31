@@ -7,13 +7,17 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import { classifyDequeue, commentIsDequeue, failedJobs, fixBrief, logReadError, matchPrFile, mentionedPaths, mergifyHint, parseLog, readsSourceIn, REQUEUE_COMMAND, requeueStore } from '../lib/dequeue.mjs';
+import { classifyDequeue, commentIsDequeue, dequeueCode, failedJobs, fixBrief, logReadError, lostMachine, matchPrFile, mentionedPaths, mergifyHint, parseLog, readsSourceIn, REQUEUE_COMMAND, requeueComment, requeueStore } from '../lib/dequeue.mjs';
 import { createClient } from '../lib/gh.mjs';
-import { EXIT, ship } from '../lib/ship.mjs';
+import { DEQUEUE_COMMAND, dequeueReason, EXIT, ship } from '../lib/ship.mjs';
 import { queueFailures } from '../lib/state.mjs';
 import { removeRepo, tempRepo } from './helpers.mjs';
 
 const MERGIFY_3728 = readFileSync(new URL('fixtures/mergify-3728-dequeue.md', import.meta.url), 'utf8');
+// Dec 2026: the comment has a table and a hidden JSON report (#6188, failed checks); the check summary still has the list (#6127,
+// taken out by hand after its batch failed).
+const MERGIFY_6188 = readFileSync(new URL('fixtures/mergify-6188-dequeue.md', import.meta.url), 'utf8');
+const CHECK_6127 = readFileSync(new URL('fixtures/mergify-6127-check.md', import.meta.url), 'utf8');
 const temps = [];
 const tempRoot = () => {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), 'shiplane-dequeue-'));
@@ -78,12 +82,13 @@ const LOG_VITEST4 = log([
   'Error: [vitest] No "useQueries" export is defined on the "convex/react" mock.',
   '⎯⎯⎯⎯⎯⎯⎯⎯',
 ]);
-const LOG_LOST = log(['Running tests...', '##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped.']);
+const LOG_LOST = log(['Running tests...', '##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.']);
 // aldrent, 29 Dec 2026: GitHub has no log of a job whose machine is gone, only this message on it.
-const LOST_NO_LOG = { name: 'App tests (2/6)', jobId: 1, log: null, logError: 'HTTP 404: the log is gone or expired', annotations: ['The self-hosted runner lost communication with the server. Verify the machine is running and has a healthy network connection.'] };
+const LOST_MESSAGE = 'The self-hosted runner lost communication with the server. Verify the machine is running and has a healthy network connection. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.';
+const LOST_NO_LOG = { name: 'App tests (2/6)', jobId: 1, log: null, logError: 'HTTP 404: the log is gone or expired', logGone: true, annotations: [{ level: 'failure', message: LOST_MESSAGE }] };
 const GATE = { name: 'Lint + Typecheck + Build', jobId: 2, log: log(['results: success skipped failure success', '##[error]Process completed with exit code 1.']) };
 
-const jobs = (...logs) => logs.map((l, i) => ({ name: `App tests (${i + 1}/3)`, jobId: 100 + i, log: l }));
+const jobs = (...logs) => logs.map((l, i) => ({ name: `App tests (${i + 1}/3)`, jobId: 100 + i, log: l, annotations: [] }));
 
 describe('Mergify report', () => {
   it('reads the failed jobs from the real #3728 dequeue comment', () => {
@@ -99,7 +104,37 @@ describe('Mergify report', () => {
   it('reads Mergify\'s comment only when it is about this dequeue', () => {
     assert.equal(commentIsDequeue(MERGIFY_3728, Date.parse('2026-11-25T20:33:00Z')), true);
     assert.equal(commentIsDequeue(MERGIFY_3728, Date.parse('2026-11-26T09:00:00Z')), false);
+    assert.equal(commentIsDequeue(MERGIFY_3728, 0), false, 'a check with no time: cannot tell');
     assert.equal(commentIsDequeue('Queue requested', Date.parse('2026-11-25T20:33:00Z')), false);
+  });
+  it('reads the failed jobs from a present comment (#6188), whose only list is in the hidden report', () => {
+    assert.deepEqual(failedJobs(MERGIFY_6188), [
+      { name: 'Merge gate', runId: 52120100404, jobId: null },
+      { name: 'App tests (1/6)', runId: 52120100404, jobId: 161162909014 },
+      { name: 'Lint + Typecheck + Build', runId: 52120100404, jobId: 161167002423 },
+    ]);
+    assert.equal(dequeueCode(MERGIFY_6188), 'CHECKS_FAILED');
+    assert.equal(dequeueCode(MERGIFY_3728), 'PR_DEQUEUED');
+  });
+  it('keeps a failed check that has no Actions link, or that Mergify only counts: nothing is requeued', () => {
+    const linked = '- ❌ [`App tests (1/3)`](https://github.com/o/r/actions/runs/5/job/11)';
+    const report = extra => `<!-- mergify:report ${JSON.stringify({ failing_checks: [{ name: 'App tests (1/3)', url: 'https://github.com/o/r/actions/runs/5/job/11' }], ...extra })} -->`;
+    const texts = {
+      'no link': `${linked}\n- ❌ \`Preview\``,
+      'another CI': `${linked}\n- ❌ [\`Preview\`](https://ci.example.com/1)`,
+      'no link in the report': report({ failing_checks: [{ name: 'App tests (1/3)', url: 'https://github.com/o/r/actions/runs/5/job/11' }, { name: 'Preview', url: null }] }),
+      'only counted': report({ failing_checks_count: 2 }),
+    };
+    for (const [what, text] of Object.entries(texts)) {
+      const found = failedJobs(text);
+      assert.equal(found.length, 2, what);
+      assert.equal(found[1].jobId, null, what);
+      const all = found.map(j => (j.jobId ? { ...j, log: LOG_LOST, annotations: [] } : { ...j, log: null }));
+      const d = classifyDequeue({ jobs: all, prFiles: [] });
+      assert.equal(d.verdict, 'unknown', what);
+      assert.match(d.reason, /Mergify gave no job link/, what);
+    }
+    assert.equal(failedJobs(linked).length, 1);
   });
   it('finds no failed job when someone took the PR out by hand', () => {
     assert.deepEqual(failedJobs('### 🚫 Left the queue\n- ⏹️ **Testing stopped** · draft [#3814](/klovr-co/aldrent/pull/3814)'), []);
@@ -205,6 +240,29 @@ describe('classifyDequeue', () => {
     }
   });
 
+  it('a job with any other error is not a lost machine, also when the machine went after it', () => {
+    const SHUTDOWN = '##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.';
+    const lost = (lines, messages = []) => lostMachine({ log: log(lines), annotations: messages });
+    const failure = message => ({ level: 'failure', message });
+    const sign = 'The runner has received a shutdown signal';
+    for (const after of ['##[error]The operation was canceled.', '##[error]Process completed with exit code 137.', '##[error]Process completed with exit code 143.']) assert.equal(lost([SHUTDOWN, after]), sign, after);
+    assert.equal(lost([SHUTDOWN], [{ level: 'warning', message: 'Node.js 20 is deprecated.' }]), sign);
+    assert.equal(lost(['error during build:', '[vite]: Rollup failed to resolve import "x" from "src/a.ts".', '##[error]Process completed with exit code 1.', SHUTDOWN]), null, 'a build error first');
+    assert.equal(lost([SHUTDOWN, '##[error]Process completed with exit code 1.']), null);
+    assert.equal(lost([SHUTDOWN], [failure('Process completed with exit code 1.')]), null, 'the other failure is an annotation');
+    assert.equal(lost(['x'], [failure(LOST_MESSAGE), failure('Cannot find name "a".')]), null);
+    // GitHub's whole message only: an app or a test can say the same words.
+    for (const said of ['Error: the worker lost communication with the server', 'The hosted runner of the shop lost its order', `Error: ${LOST_MESSAGE}`]) {
+      assert.equal(lost([`##[error]${said}`]), null, said);
+      assert.equal(lost(['x'], [failure(said)]), null, said);
+    }
+    assert.equal(lost(['x'], [failure('The hosted runner: GitHub Actions 12 lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.')]), 'The hosted runner: GitHub Actions 12 lost communication with the server');
+    // What could not be read may hold another error. Only "there is no log" (404) is an answer.
+    assert.equal(lostMachine({ log: log([SHUTDOWN]), annotations: undefined }), null, 'annotations not read');
+    assert.equal(lostMachine({ log: null, logGone: false, annotations: LOST_NO_LOG.annotations }), null, 'log not read');
+    assert.equal(lostMachine(LOST_NO_LOG), 'The self-hosted runner lost communication with the server');
+  });
+
   it('unknown: no lost machine from words a test or a build printed', () => {
     for (const line of ['Error: socket hang up', 'JavaScript heap out of memory', 'HTTP 502', 'the worker lost communication with the server']) {
       assert.equal(classifyDequeue({ jobs: jobs(log([line, '##[error]Process completed with exit code 1.'])), prFiles: PR_3728 }).verdict, 'unknown', line);
@@ -267,7 +325,21 @@ describe('requeue count', () => {
   });
 });
 
+// A stand-in for gh, first on PATH. The new one refuses a log with colour codes without the flag; the old one has no such flag.
+const withGh = (script, fn) => {
+  const dir = tempRoot();
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try {
+    return fn(createClient('o/r'));
+  } finally {
+    process.env.PATH = path;
+  }
+};
+
 // The state machine with a fake GitHub. Mergify answers each queue command; `dequeues` scripts what happens next.
+// f.pr is GitHub's copy of the PR: a test changes it to push, hold or close. onRead(name) runs before each client call.
 function fake({ files, logs, dequeues, mergifyComment = '' }) {
   let t = Date.parse('2026-11-25T19:00:00Z');
   const clock = () => t;
@@ -275,27 +347,39 @@ function fake({ files, logs, dequeues, mergifyComment = '' }) {
     t += ms;
   };
   const comments = [];
-  let check = null;
-  let posted = 0;
+  const times = [];
+  const checks = new Map();
+  const pr = { number: 9, state: 'OPEN', isDraft: false, labels: ['approved'], headRefOid: 'head1', baseRefName: 'staging', title: 't', url: 'u' };
+  const f = { clock, sleep, comments, times, checks, pr, posted: 0, onRead: () => {} };
+  f.settled = (title, summary, inMs = 60_000) => {
+    const at = new Date(t + inMs).toISOString();
+    return { status: 'completed', title, summary, completedAt: at, startedAt: at };
+  };
   const client = {
-    pr: async () => ({ number: 9, state: 'OPEN', isDraft: false, labels: ['approved'], headRefOid: 'head1', baseRefName: 'staging', title: 't', url: 'u' }),
-    mergifyCheck: async () => check,
+    pr: async () => ({ ...pr, labels: [...pr.labels] }),
+    mergifyCheck: async sha => checks.get(sha) ?? null,
     comment: async (_n, body) => {
       comments.push(body);
+      times.push(t);
       if (body === '@mergifyio queue' || body === REQUEUE_COMMAND) {
-        const next = dequeues[posted++];
-        const at = new Date(t + 60_000).toISOString();
-        check = next ? { status: 'completed', title: 'Dequeued from the queue', summary: next, completedAt: at, startedAt: at } : { status: 'in_progress', title: 'Running merge queue checks', summary: '' };
+        const next = dequeues[f.posted++];
+        checks.set(pr.headRefOid, next ? f.settled('Dequeued from the queue', next) : { status: 'in_progress', title: 'Running merge queue checks', summary: '' });
       }
     },
-    addLabels: async () => {},
-    removeLabels: async () => {},
+    addLabels: async (_n, labels) => { pr.labels.push(...labels); },
+    removeLabels: async (_n, labels) => { pr.labels = pr.labels.filter(l => !labels.includes(l)); },
     prFiles: async () => files,
     openPrsWithLabel: async () => [],
     jobLog: async id => logs[id] ?? (() => { throw new Error('gh: Resource not accessible by integration (HTTP 403)'); })(),
+    jobAnnotations: async () => [],
     mergifyComment: async () => mergifyComment,
+    myComments: async () => comments.map((body, i) => ({ body, at: times[i] })),
   };
-  return { client, clock, sleep, comments };
+  f.client = Object.fromEntries(Object.entries(client).map(([name, call]) => [name, async (...args) => {
+    f.onRead(name, args);
+    return call(...args);
+  }]));
+  return f;
 }
 const run = (f, root, extra = {}) => ship({ client: f.client, number: 9, config: { shipTarget: 'staging', branches: { staging: 'staging' } }, clock: f.clock, sleep: f.sleep, log: () => {}, root, timeoutMs: 60 * 60_000, ...extra });
 const report = jobId => `**So far**\n- ❌ **Checks failed**\n  - ❌ [\`Merge gate\`](https://github.com/o/r/actions/runs/5)\n  - ❌ [\`App tests (2/3)\`](https://github.com/o/r/actions/runs/5/job/${jobId})\n\n**Reason**\n\nchecks failed`;
@@ -346,8 +430,11 @@ describe('ship on dequeue', () => {
   });
 
   it('a lost machine with no log is requeued by GitHub\'s message on the job; without that message it is not', async () => {
-    for (const [annotations, requeued] of [[async () => LOST_NO_LOG.annotations, 1], [async () => { throw new Error('HTTP 502'); }, 0]]) {
+    const gone = async () => { throw new Error('gh: HTTP 404'); };
+    const refused = async () => { throw new Error('gh: HTTP 403'); };
+    for (const [jobLog, annotations, requeued] of [[gone, async () => LOST_NO_LOG.annotations, 1], [gone, refused, 0], [refused, async () => LOST_NO_LOG.annotations, 0]]) {
       const f = fake({ files: PR_3767, logs: {}, dequeues: [report(11), report(11)] });
+      f.client.jobLog = jobLog;
       f.client.jobAnnotations = annotations;
       assert.equal((await run(f, tempRoot())).code, EXIT.dequeued);
       assert.equal(f.comments.filter(c => c === REQUEUE_COMMAND).length, requeued);
@@ -376,12 +463,12 @@ describe('ship on dequeue: review fixes from aldrent #3825 and 1.2.0 queue failu
 
   it('reads Mergify\'s comment when the check lists no jobs, but not an older comment', async () => {
     const at = '2026-11-25T19:02:00Z'; // the fake's dequeue lands at 19:01 + polls
-    const fresh = MERGIFY_3728.replace(/"left_at": "[^"]+"/, `"left_at": "${at}"`);
-    const f = fake({ files: PR_3728, logs: { 139453688398: LOG_PAGED_READ_GUARD, 139453688692: '', 139458578909: '' }, dequeues: ['**Reason**\n\nchecks failed'], mergifyComment: fresh });
+    const fresh = MERGIFY_6188.replaceAll(/"left_at": "[^"]+"/g, `"left_at": "${at}"`);
+    const f = fake({ files: PR_3728, logs: { 161162909014: LOG_PAGED_READ_GUARD, 161167002423: '' }, dequeues: ['**Reason**\n\nchecks failed'], mergifyComment: fresh });
     const r = await run(f, tempRoot());
     assert.equal(r.code, EXIT.ownFailure, r.line);
 
-    const old = fake({ files: PR_3728, logs: { 139453688398: LOG_PAGED_READ_GUARD }, dequeues: ['**Reason**\n\nQueue conditions are not satisfied'], mergifyComment: MERGIFY_3728 });
+    const old = fake({ files: PR_3728, logs: { 139453688398: LOG_PAGED_READ_GUARD }, dequeues: ['**Reason**\n\nQueue conditions are not satisfied'], mergifyComment: MERGIFY_6188 });
     const stale = await run(old, tempRoot());
     assert.equal(stale.code, EXIT.dequeued, 'a comment from an earlier dequeue says nothing about this one');
     assert.match(stale.line, /Queue conditions are not satisfied/);
@@ -454,6 +541,211 @@ describe('ship on dequeue: review fixes from aldrent #3825 and 1.2.0 queue failu
   });
 });
 
+describe('ship puts a PR back only for a lost machine (review of #17, 31 Dec 2026)', () => {
+  const NOTE = /^shiplane: Mergify took this PR out/;
+  const commands = f => f.comments.filter(c => c === '@mergifyio queue' || c === REQUEUE_COMMAND);
+  const lostOnce = extra => fake({ files: PR_3767, logs: { 11: LOG_LOST }, dequeues: [report(11)], ...extra });
+
+  it('taken out by a person or a queue rule, with failed jobs of an earlier batch in the report: exit 3 and the reason', async () => {
+    const lost = { 162185951199: LOG_LOST, 162190847615: LOG_LOST, 139453688398: LOG_LOST, 139453688692: LOG_LOST, 139458578909: LOG_LOST };
+    for (const [title, summary, reason] of [
+      ['Dequeued — pull request manually dequeued', CHECK_6127, /dequeued by @mmtmr with a `dequeue` command/],
+      ['Dequeued — pull request dequeued', MERGIFY_3728, /has been dequeued: Queue conditions are not satisfied$/],
+    ]) {
+      assert.ok(failedJobs(summary).length >= 3, 'the report lists failed jobs');
+      const f = fake({ files: PR_3767, logs: lost, dequeues: ['x'] });
+      f.settled = () => ({ status: 'completed', title, summary, completedAt: '2026-11-25T19:01:00Z', startedAt: '2026-11-25T19:01:00Z' });
+      f.client.jobLog = async () => assert.fail('no log decides this');
+      const root = tempRoot();
+      const failures = queueFailures({ root, number: 9 });
+      const r = await run(f, root, { failures });
+      assert.equal(r.code, EXIT.dequeued, r.line);
+      assert.match(r.line, reason);
+      assert.equal(commands(f).length, 1, 'only the first queue command');
+      assert.equal(failures.failed('head1'), null);
+      assert.ok(!existsSync(join(root, '.agents/state/fix-9.md')));
+    }
+  });
+
+  it('the code in Mergify\'s comment wins over a check that says only "checks failed"', async () => {
+    const byHand = MERGIFY_6188.replaceAll(/"left_at": "[^"]+"/g, '"left_at": "2026-11-25T19:01:00Z"').replaceAll('"CHECKS_FAILED"', '"PR_MANUALLY_DEQUEUED"');
+    const f = fake({ files: PR_3767, logs: { 161162909014: LOG_LOST, 161167002423: LOG_LOST }, dequeues: ['**Reason**\n\nchecks failed'], mergifyComment: byHand });
+    const r = await run(f, tempRoot());
+    assert.equal(r.code, EXIT.dequeued);
+    assert.equal(commands(f).length, 1);
+  });
+
+  // What a person does to the PR, and the moment: while the logs are read, and right before each write of the requeue.
+  const acts = {
+    hold: f => f.pr.labels.push('hold'),
+    'needs-owner': f => f.pr.labels.push('needs-owner'),
+    draft: f => { f.pr.isDraft = true; },
+    closed: f => { f.pr.state = 'CLOSED'; },
+    'approved taken off an owner file': f => { f.pr.labels = f.pr.labels.filter(l => l !== 'approved'); },
+    push: f => { f.pr.headRefOid = 'head2'; f.checks.set('head2', f.settled('Merge queue is ready', '', 0)); },
+  };
+  const moments = {
+    'while it reads the logs': (f, _root, name) => name === 'jobLog',
+    'before the record': (f, _root, name) => name === 'myComments',
+    'before the comment': (f, root, name) => name === 'pr' && requeueStore(root, 9).count('head1') === 1,
+    'before the label': (f, _root, name) => name === 'pr' && f.comments.some(c => NOTE.test(c)),
+    'before the requeue command': (f, _root, name) => name === 'pr' && f.comments.some(c => NOTE.test(c)) && f.pr.labels.includes('queue'),
+  };
+  for (const [act, change] of Object.entries(acts)) {
+    it(`${act}, just before a write: no requeue`, async () => {
+      for (const [moment, now] of Object.entries(moments)) {
+        const root = tempRoot();
+        const f = lostOnce();
+        let done = false;
+        f.onRead = name => {
+          if (done || !now(f, root, name)) return;
+          done = true;
+          change(f);
+        };
+        // Someone took the label off meanwhile, so the requeue has a label to write.
+        if (moment === 'before the label') f.client.jobAnnotations = async () => { f.pr.labels = f.pr.labels.filter(l => l !== 'queue'); return []; };
+        const labels = [];
+        const addLabels = f.client.addLabels;
+        f.client.addLabels = async (n, l) => { if (done) labels.push(...l); return addLabels(n, l); };
+        const base = f.client.pr;
+        f.client.pr = async n => (f.checks.get('head2')?.title === 'Running merge queue checks' ? { ...(await base(n)), state: 'MERGED', mergeCommit: { oid: 'm1' } } : base(n));
+        const config = { shipTarget: 'staging', branches: { staging: 'staging' }, needsOwner: { paths: ['packages/design-system/**'], categories: [] } };
+        const r = await run(f, root, { config });
+        const at = `${act} ${moment}`;
+        assert.ok(done, at);
+        assert.ok(!f.comments.includes(REQUEUE_COMMAND), at);
+        assert.deepEqual(labels, [], at);
+        assert.equal(f.comments.some(c => NOTE.test(c)), moment === 'before the label' || moment === 'before the requeue command', at);
+        if (act === 'push') {
+          assert.equal(r.code, EXIT.ok, `${at}: ${r.line}`);
+          assert.equal(commands(f).length, 2, `${at}: queued again for the new head`);
+          assert.ok(!f.comments.includes(DEQUEUE_COMMAND), `${at}: the new head is not dequeued`);
+        } else {
+          assert.equal(r.code, EXIT.refused, `${at}: ${r.line}`);
+          assert.equal(commands(f).length, 1, at);
+        }
+      }
+    });
+  }
+
+  it('a push while an own failure is read: the new head is not dequeued, and no brief is written', async () => {
+    const root = tempRoot();
+    const f = fake({ files: PR_3728, logs: { 11: LOG_PAGED_READ_GUARD }, dequeues: [report(11)] });
+    f.onRead = name => { if (name === 'jobLog') acts.push(f); };
+    const base = f.client.pr;
+    f.client.pr = async n => (f.checks.get('head2')?.title === 'Running merge queue checks' ? { ...(await base(n)), state: 'MERGED', mergeCommit: { oid: 'm1' } } : base(n));
+    const r = await run(f, root);
+    assert.equal(r.code, EXIT.ok, r.line);
+    assert.ok(!f.comments.includes(DEQUEUE_COMMAND));
+    assert.ok(!existsSync(join(root, '.agents/state/fix-9.md')));
+  });
+
+  it('a push between taking the labels off and the dequeue command: the new head keeps its place and its labels', async () => {
+    const f = fake({ files: PR_3767, logs: { 11: LOG_VITEST4 }, dequeues: [report(11)] });
+    const removeLabels = f.client.removeLabels;
+    f.client.removeLabels = async (n, l) => { await removeLabels(n, l); acts.push(f); };
+    const base = f.client.pr;
+    f.client.pr = async n => (f.checks.get('head2')?.title === 'Running merge queue checks' ? { ...(await base(n)), state: 'MERGED', mergeCommit: { oid: 'm1' } } : base(n));
+    const r = await run(f, tempRoot());
+    assert.equal(r.code, EXIT.ok, r.line);
+    assert.ok(!f.comments.includes(DEQUEUE_COMMAND));
+    assert.ok(f.pr.labels.includes('queue'));
+  });
+
+  it('hold during the queue check: the queue command is not posted', async () => {
+    const f = lostOnce();
+    const r = await run(f, tempRoot(), { queueCheck: async () => { if (f.pr.labels.includes('queue')) f.pr.labels.push('hold'); return { ok: true }; } });
+    assert.equal(r.code, EXIT.refused, r.line);
+    assert.equal(r.waiting, 'hold');
+    assert.deepEqual(commands(f), []);
+  });
+
+  it('a dequeue that no run saw, with no requeue before it: a new run reads it first, reports it once, and queues when run again', async () => {
+    const root = tempRoot();
+    const f = fake({ files: PR_3767, logs: { 11: LOG_VITEST4 }, dequeues: [] });
+    f.checks.set('head1', f.settled('Dequeued — checks failed', report(11), 0));
+    const first = await run(f, root);
+    assert.equal(first.code, EXIT.dequeued);
+    assert.match(first.line, /finance-expenses-primary\.test\.tsx/);
+    assert.deepEqual(commands(f), []);
+    await run(f, root); // started by the thread that now knows the reason
+    assert.deepEqual(commands(f), ['@mergifyio queue']);
+  });
+
+  it('a PR that shiplane itself took out (hold) is queued by the next run', async () => {
+    const root = tempRoot();
+    const f = lostOnce({ dequeues: [] });
+    let polls = 0;
+    f.onRead = name => { if (name === 'pr' && f.posted && ++polls === 2) f.pr.labels.push('hold'); };
+    assert.equal((await run(f, root)).code, EXIT.refused);
+    assert.ok(f.comments.includes(DEQUEUE_COMMAND));
+    f.onRead = () => {};
+    f.checks.set('head1', f.settled('Dequeued — pull request manually dequeued', CHECK_6127, 5_000));
+    await f.sleep(60_000);
+    f.pr.labels = ['approved'];
+    await run(f, root);
+    assert.equal(commands(f).length, 2);
+  });
+
+  it('a restart after a requeue: waits the grace time, posts the queue command once, then stops', async () => {
+    const root = tempRoot();
+    const f = lostOnce();
+    f.checks.set('head1', f.settled('Dequeued — checks failed', report(11), 0));
+    requeueStore(root, 9).record('head1', 'the CI machine was lost', f.clock() + 10_000);
+    const start = f.clock();
+    const comment = f.client.comment;
+    const at = [];
+    f.client.comment = async (_n, body) => { f.comments.push(body); if (body === '@mergifyio queue') at.push(f.clock() - start); }; // Mergify answers nothing
+    const r = await run(f, root);
+    f.client.comment = comment;
+    assert.equal(r.code, EXIT.timeout, r.line);
+    assert.match(r.line, /did not answer the requeue/);
+    assert.equal(at.length, 1);
+    assert.ok(at[0] > 3 * 60_000, `posted after ${at[0]} ms`);
+  });
+
+  it('a requeue from another worktree or machine counts: its comment names the head', async () => {
+    const note = (head, by) => ({ body: requeueComment({ reason: 'the CI machine was lost (x)' }, head), by });
+    for (const [comment, requeues] of [[note('head1'), 0], [note('head0'), 1]]) {
+      const f = fake({ files: PR_3767, logs: { 11: LOG_LOST }, dequeues: [report(11)] });
+      f.comments.push(comment.body);
+      f.times.push(f.clock() - 60 * 60_000);
+      const r = await run(f, tempRoot(), { timeoutMs: 20 * 60_000 });
+      assert.equal(f.comments.filter(c => c === REQUEUE_COMMAND).length, requeues, comment.body);
+      if (!requeues) assert.match(r.line, /second time/);
+    }
+    // Its own comments cannot be read: it cannot tell, so it stops.
+    const f = lostOnce();
+    f.client.myComments = async () => { throw new Error('gh: HTTP 403'); };
+    const r = await run(f, tempRoot());
+    assert.equal(r.code, EXIT.dequeued);
+    assert.match(r.line, /could not read its comments/);
+    assert.equal(commands(f).length, 1);
+  });
+
+  it('dequeueReason: "has been dequeued" alone says nothing, so the next line is added', () => {
+    assert.match(dequeueReason({ summary: MERGIFY_3728 }), /has been dequeued: Queue conditions are not satisfied$/);
+    assert.match(dequeueReason({ summary: CHECK_6127 }), /with a `dequeue` command$/);
+  });
+});
+
+describe('client: who wrote it', () => {
+  const comment = (login, body, created_at = '2026-12-31T01:00:00Z') => ({ user: { login }, body, created_at, updated_at: created_at });
+  const answer = value => `cat <<'JSON'\n${JSON.stringify(value)}\nJSON`;
+  it('reads Mergify\'s comment and check only from Mergify\'s own bot and app', () => {
+    const comments = [comment('mergify[bot]', 'Mergify Payload real'), comment('mergify-fan', 'Mergify Payload fake', '2026-12-31T02:00:00Z'), comment('my-mergify[bot]', 'Mergify Payload fake', '2026-12-31T03:00:00Z')];
+    assert.equal(withGh(answer([comments]), c => c.mergifyComment(1)), 'Mergify Payload real');
+    const run = (id, slug, title) => ({ id, status: 'completed', conclusion: 'neutral', started_at: `2026-12-31T0${id}:00:00Z`, output: { title }, ...(slug ? { app: { slug } } : {}) });
+    assert.equal(withGh(answer({ check_runs: [run(1, 'mergify', 'real'), run(2, 'github-actions', 'fake')] }), c => c.mergifyCheck('a')).title, 'real');
+    assert.equal(withGh(answer({ check_runs: [run(1, null, 'no app given')] }), c => c.mergifyCheck('a')).title, 'no app given');
+  });
+  it('myComments: only this login\'s; jobAnnotations keeps the level', () => {
+    const script = `case "$*" in *graphql*) ${answer({ data: { viewer: { login: 'me' } } })}\n;; *) ${answer([[comment('me', 'mine'), comment('you', 'yours')]])}\n;; esac`;
+    assert.deepEqual(withGh(script, c => c.myComments(1)), [{ body: 'mine', at: Date.parse('2026-12-31T01:00:00Z') }]);
+    assert.deepEqual(withGh(answer([{ annotation_level: 'failure', message: 'x' }]), c => c.jobAnnotations(1)), [{ level: 'failure', message: 'x' }]);
+  });
+});
+
 describe('readsSourceIn', () => {
   it('finds a workspace-relative test in the checkout and tells a guard by its fs reads', () => {
     const dir = tempRepo({ 'apps/web/__tests__/forms-audit.test.ts': "import { readFileSync } from 'node:fs';\nreadFileSync('x');\n", 'apps/web/__tests__/plain.test.ts': 'expect(1).toBe(1);\n' });
@@ -470,18 +762,6 @@ describe('readsSourceIn', () => {
 });
 
 describe('jobLog', () => {
-  // A stand-in for gh, first on PATH. The new one refuses a log with colour codes without the flag; the old one has no such flag.
-  const withGh = (script, fn) => {
-    const dir = tempRoot();
-    writeFileSync(join(dir, 'gh'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-    const path = process.env.PATH;
-    process.env.PATH = `${dir}:${path}`;
-    try {
-      return fn(createClient('o/r'));
-    } finally {
-      process.env.PATH = path;
-    }
-  };
   it('reads a log with colour codes, with a new gh and with an old one', () => {
     const fresh = 'case "$*" in *--allow-escape-sequences*) printf "\\033[31mFAIL\\033[0m";; *) echo "the response contains terminal escape sequences" >&2; exit 1;; esac';
     const old = 'case "$*" in *--allow-escape-sequences*) echo "unknown flag: --allow-escape-sequences" >&2; exit 1;; *) printf "\\033[31mFAIL\\033[0m";; esac';

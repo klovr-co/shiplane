@@ -46,7 +46,7 @@ Without being asked, use `--now` only when the ship branch is red, your PR fixes
 |---|---|---|
 | 0 | merged, deploy done (or none configured) | open `liveUrl`, check the changed screens, report once with a screenshot |
 | 2 | refused: `hold`, `needs-owner`, a needsOwner file without `approved`, closed, wrong base, or another PR has `hotfix` | follow `next:`; for needs-owner, ask the one question |
-| 3 | out of the queue: conflict, unmet conditions, taken out by hand, dequeued a second time for a lost machine, or a failed job that is not clearly the PR's own (the line names it) | read the log of each named job; fix, push (the gate runs), `ship <n> --background` again; report once for a second lost machine or a log you cannot read |
+| 3 | out of the queue: conflict, unmet conditions, taken out by hand or by a queue rule (the line says who or why: ask before you put it back), a dequeue no earlier run reported, dequeued a second time for a lost machine, or a failed job that is not clearly the PR's own (the line names it) | read the log of each named job; fix, push (the gate runs), `ship <n> --background` again; report once for a second lost machine or a log you cannot read |
 | 4 | merged but the deploy failed | open the run; fix forward with a new PR and ship it |
 | 5 | timed out | open the PR's "Mergify Merge Queue" check; report once if you cannot move it |
 | 6 | dequeued for its **own** failure; the fix brief is in `.agents/state/fix-<n>.md` | start a fix worker on a cloud machine (the repo's rule for heavy jobs) with that brief; it fixes the code, never the test, pushes, and runs `ship <n> --background` again. Don't ask the user first. |

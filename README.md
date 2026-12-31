@@ -69,15 +69,23 @@ failure it is. It never skips, loosens or edits a test.
   code (never the test), runs the failing test and the pre-push gate, pushes, and runs `shiplane <pr> --background` again,
   which queues the PR again. The brief names the PR, the failing tests with their output, the PR files they point at, the
   other failures in the batch, and any log it could not read.
-- **Lost machine** (every failed job lost its CI machine, by GitHub's own message on the job): it posts one comment saying why, then
-  `@mergifyio requeue`, once per head. The count is in `.agents/state/requeue-<pr>.json` and is written before the comment,
-  so a failed post never comments twice. A second one for the same head exits 3. A lost machine does not count
-  against the head in `queue-failed-<pr>.json`.
-- **Anything else** (a failed test that is not in the PR, a log it cannot read or explain): it never requeues. It exits 3, and
-  the line names each failed job, so the thread that owns the PR reads the log. A PR often breaks a test it did not change.
-- **No failed job** in the report (taken out by hand or by a queue rule), or a conflict: exit 3 as before.
-- A run that restarts after the requeue (its shell was killed) reads the requeue file first: a dequeue it missed is decided
-  before it posts, and the dequeue the earlier run already requeued for is not counted twice.
+- **Lost machine** (every failed job lost its CI machine, by GitHub's own whole message on the job, and has no other error than a
+  cancel or exit 137 or 143): it posts one comment saying why, then `@mergifyio requeue`, once per head. The count is in
+  `.agents/state/requeue-<pr>.json` and is written before the comment, so a failed post never comments twice. The comment names
+  the head sha, and such comments by the same GitHub login count too, so another worktree or machine does not requeue it again.
+  A second one for the same head exits 3. A lost machine does not count against the head in `queue-failed-<pr>.json`.
+- **Anything else** (a failed test that is not in the PR, a failed check with no Actions link, a log or message it cannot read or
+  explain): it never requeues. It exits 3, and the line names each failed job, so the thread that owns the PR reads the log. A PR
+  often breaks a test it did not change.
+- **Taken out by a person, a queue rule or a conflict**: exit 3 with the reason. The failed jobs of an earlier batch, which the
+  report can still list, decide nothing.
+- Before every write (a comment, a label, the requeue record, the dequeue command) it reads the PR again. `hold`, `needs-owner`, a
+  draft, a closed PR, or an owner file without `approved` stops it. When the head moved, it writes nothing and goes on with the new
+  head: an old head's failure never dequeues a new one.
+- A run that starts on a dequeued head decides that dequeue first, unless a run in the same checkout already reported it: so a
+  failure that nobody saw (the shell was killed) is reported once, and the next run queues the head. When an earlier run already
+  requeued it, the new run waits 3 min for Mergify, posts `@mergifyio queue` at most once, then exits 5.
+- The run lock (`ship-<pr>.lock`) is per worktree: two worktrees or machines can ship the same PR at the same time. Run it from one.
 
 ## Settings (`.agents/config.yml`)
 
