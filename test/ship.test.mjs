@@ -126,6 +126,26 @@ test('waiting on a conflict: exit 3, next step says merge the ship branch in', a
   assert.match(out.next, /merge origin\/main into the branch/);
 });
 
+test('waiting on the PR check: a check that needs 25 min is waited for, one that never ends is reported after 30 min', async () => {
+  const waiting = w => w.check('completed', 'Waiting for queue conditions', '**Waiting for**\n- ⏳ `check-success = PR check`\n');
+  const passes = new World();
+  passes.checks.set(passes.pr.headRefOid, waiting(passes));
+  passes.queueDelayMs = 10 ** 9;
+  passes.at(25 * 60_000, () => Object.assign(passes.pr, { state: 'MERGED', mergeCommit: { oid: passes.mergeSha } }));
+  const ok = await ship(passes.opts({ config: { ...CONFIG, deployWorkflows: [] } }));
+  assert.equal(ok.code, EXIT.ok, ok.line);
+
+  const never = new World();
+  never.checks.set(never.pr.headRefOid, waiting(never));
+  never.queueDelayMs = 10 ** 9;
+  const start = never.t;
+  const out = await ship(never.opts());
+  assert.equal(out.code, EXIT.dequeued);
+  assert.match(out.line, /waiting for check-success = PR check/);
+  const minutes = (never.t - start) / 60_000;
+  assert.ok(minutes >= 30 && minutes < 32, `gave up after ${minutes} min`);
+});
+
 test('someone adds hold while queued: stops with exit 2', async () => {
   const w = new World();
   w.at(5 * 60_000, () => w.pr.labels.push('hold'));
